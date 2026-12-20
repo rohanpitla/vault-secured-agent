@@ -7,7 +7,8 @@ Twilio calls two webhooks per client:
 For each request the agent:
   1. logs in to Vault as that client (AppRole, 15-minute token) and reads that client's secrets only
   2. verifies the request really came from Twilio, using the client's auth token from Vault
-  3. checks the client's daily SMS cap and the per-conversation limit
+  3. drops Twilio retries of an event it already handled, then checks the
+     client's daily SMS cap and the per-caller daily limit
   4. asks the LLM for a reply; the prompt holds the customer's words and business name, never a key
   5. sends the reply through Twilio and alerts the owner on anything unusual
 """
@@ -55,7 +56,17 @@ async def _verified_form(request: Request, client_id: str, twilio: dict) -> dict
                                   request.headers.get("X-Twilio-Signature", "")):
         log.warning("rejected unsigned request for client=%s", client_id)
         raise HTTPException(status_code=403, detail="invalid signature")
+    if not form.get("From"):
+        raise HTTPException(status_code=400, detail="missing From")
     return form
+
+
+def _is_retry(client_id: str, form: dict[str, str]) -> bool:
+    sid = form.get("MessageSid") or form.get("CallSid")
+    if sid and not guard.first_delivery(client_id, sid):
+        log.info("ignored repeated webhook client=%s", client_id)
+        return True
+    return False
 
 
 def llm_reply(api_key: str, business: str, customer_text: str) -> str:
@@ -97,7 +108,7 @@ def _secrets(client_id: str) -> tuple[dict, dict, dict]:
 
 
 def _send_guarded(client_id: str, twilio: dict, limits: dict, caller: str, body: str) -> None:
-    ok, reason = guard.allow(client_id, caller, int(limits.get("daily_sms_cap", 50)))
+    ok, reason = guard.reserve(client_id, caller, int(limits.get("daily_sms_cap", 50)))
     if not ok:
         log.warning("blocked send client=%s reason=%s", client_id, reason)
         if limits.get("owner_phone"):
@@ -105,13 +116,14 @@ def _send_guarded(client_id: str, twilio: dict, limits: dict, caller: str, body:
                      f"Agent paused for a caller ({reason.replace('_', ' ')}). Please follow up directly.")
         return
     send_sms(twilio, caller, body)
-    guard.record(client_id, caller)
 
 
 @app.post("/t/{client_id}/missed-call")
 async def missed_call(client_id: str, request: Request):
     twilio, _, limits = _secrets(client_id)
     form = await _verified_form(request, client_id, twilio)
+    if _is_retry(client_id, form):
+        return _empty_twiml()
     if form.get("DialCallStatus", form.get("CallStatus")) in {"completed", "answered"}:
         return _empty_twiml()
     business = limits.get("business_name", "our team")
@@ -125,6 +137,8 @@ async def missed_call(client_id: str, request: Request):
 async def inbound_sms(client_id: str, request: Request):
     twilio, llm, limits = _secrets(client_id)
     form = await _verified_form(request, client_id, twilio)
+    if _is_retry(client_id, form):
+        return _empty_twiml()
     try:
         reply = llm_reply(llm["api_key"], limits.get("business_name", "our team"), form.get("Body", ""))
     except httpx.HTTPError:

@@ -130,10 +130,44 @@ def test_twilio_signature_check():
 def test_spend_guard_caps(tmp_path):
     g = SpendGuard(tmp_path / "s.db")
     for _ in range(3):
-        assert g.allow("acme-hvac", "+1555", daily_cap=3)[0]
-        g.record("acme-hvac", "+1555")
-    assert g.allow("acme-hvac", "+1555", daily_cap=3) == (False, "daily_cap")
-    assert g.allow("bright-floors", "+1555", daily_cap=3)[0]  # caps are per client
+        assert g.reserve("acme-hvac", "+1555", daily_cap=3)[0]
+    assert g.reserve("acme-hvac", "+1555", daily_cap=3) == (False, "daily_cap")
+    assert g.reserve("bright-floors", "+1555", daily_cap=3)[0]  # caps are per client
+
+
+def test_per_caller_daily_limit(tmp_path):
+    g = SpendGuard(tmp_path / "s.db")
+    for _ in range(SpendGuard.MAX_MESSAGES_PER_CALLER_PER_DAY):
+        assert g.reserve("acme-hvac", "+1555", daily_cap=100)[0]
+    assert g.reserve("acme-hvac", "+1555", daily_cap=100) == (False, "caller_limit")
+    assert g.reserve("acme-hvac", "+1666", daily_cap=100)[0]  # other callers unaffected
+
+
+def test_cap_holds_under_concurrent_requests(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    g = SpendGuard(tmp_path / "s.db")
+    with ThreadPoolExecutor(16) as pool:
+        results = list(pool.map(lambda i: g.reserve("acme-hvac", f"+1{i}", daily_cap=5)[0], range(50)))
+    assert sum(results) == 5
+
+
+def test_old_rows_are_purged(tmp_path, monkeypatch):
+    import guards
+    g = SpendGuard(tmp_path / "s.db")
+    g.reserve("acme-hvac", "+1555", daily_cap=5)
+    g.first_delivery("acme-hvac", "SM1")
+    monkeypatch.setattr(guards.time, "time", lambda: 10**12)  # far future
+    g.reserve("acme-hvac", "+1666", daily_cap=5)
+    rows = g._db.execute("SELECT caller FROM sms").fetchall()
+    assert rows == [("+1666",)]
+    assert g._db.execute("SELECT COUNT(*) FROM webhooks").fetchone()[0] == 0
+
+
+def test_twilio_retry_is_delivered_once(tmp_path):
+    g = SpendGuard(tmp_path / "s.db")
+    assert g.first_delivery("acme-hvac", "SM123")
+    assert not g.first_delivery("acme-hvac", "SM123")
+    assert g.first_delivery("bright-floors", "SM123")  # scoped per client
 
 
 def test_secrets_never_reach_the_model(vault, monkeypatch, tmp_path):
@@ -177,3 +211,15 @@ def test_secrets_never_reach_the_model(vault, monkeypatch, tmp_path):
     r = c.post("/t/acme-hvac/sms", data=params, headers={"X-Twilio-Signature": "forged"})
     assert r.status_code == 403
     assert len(sent) == 1
+
+    # Twilio retrying the same message must not text the customer twice.
+    retry = {**params, "MessageSid": "SM42"}
+    sig = _sign("acme-token", url, retry)
+    assert c.post("/t/acme-hvac/sms", data=retry, headers={"X-Twilio-Signature": sig}).status_code == 200
+    assert c.post("/t/acme-hvac/sms", data=retry, headers={"X-Twilio-Signature": sig}).status_code == 200
+    assert len(sent) == 2
+
+    # An unknown client is refused without a Vault login.
+    logins = fake.logins
+    assert c.post("/t/not-a-client/sms", data=params).status_code == 404
+    assert fake.logins == logins
