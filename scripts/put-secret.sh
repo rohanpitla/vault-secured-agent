@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Store or update one of a client's secrets. Values are typed at a prompt,
 # so they never land in shell history or in process listings.
-#   ./scripts/put-secret.sh lj-flooring twilio   -> account_sid, auth_token, from_number
-#   ./scripts/put-secret.sh lj-flooring llm      -> api_key
-#   ./scripts/put-secret.sh lj-flooring limits   -> daily_sms_cap, owner_phone
+#   ./scripts/put-secret.sh acme-hvac twilio   -> account_sid, auth_token, from_number
+#   ./scripts/put-secret.sh acme-hvac llm      -> api_key
+#   ./scripts/put-secret.sh acme-hvac limits   -> daily_sms_cap, owner_phone
 source "$(dirname "$0")/lib.sh"
 require_token
 

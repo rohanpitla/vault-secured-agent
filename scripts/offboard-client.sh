@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Offboard a client in one step: revoke every live token, remove its login,
 # its policy and all versions of its secrets.
-#   ./scripts/offboard-client.sh lj-flooring
+#   ./scripts/offboard-client.sh acme-hvac
 source "$(dirname "$0")/lib.sh"
 require_token
 

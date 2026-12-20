@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Onboard a client: its own policy, its own AppRole, its own credential file.
-#   ./scripts/add-client.sh lj-flooring
+#   ./scripts/add-client.sh acme-hvac
 source "$(dirname "$0")/lib.sh"
 require_token
 

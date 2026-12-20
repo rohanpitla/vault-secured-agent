@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Issue a fresh AppRole secret_id for a client and destroy all the old ones.
 # Run on a schedule (cron, monthly) and immediately after any suspected leak.
-#   ./scripts/rotate-secret-id.sh lj-flooring
+#   ./scripts/rotate-secret-id.sh acme-hvac
 source "$(dirname "$0")/lib.sh"
 require_token
 
