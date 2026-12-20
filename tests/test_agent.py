@@ -15,7 +15,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "agent"))
 
 from guards import SpendGuard, twilio_signature_valid  # noqa: E402
-from vault_client import ClientVault, VaultError  # noqa: E402
+from vault_client import ClientVault, VaultError, VaultRegistry  # noqa: E402
 
 SECRETS = {
     "acme-hvac": {"twilio": {"account_sid": "AC_acme", "auth_token": "acme-token", "from_number": "+15550001"},
@@ -100,6 +100,17 @@ def test_missing_credentials_file_is_an_error(vault):
     _, d, http = vault
     with pytest.raises(VaultError):
         ClientVault("no-such-client", "http://vault:8200", d, http).read("twilio")
+
+
+def test_unknown_or_malformed_client_never_reaches_vault(vault):
+    fake, d, http = vault
+    reg = VaultRegistry("http://vault:8200", str(d), http)
+    assert reg.knows("acme-hvac")
+    for bad in ("no-such-client", "..", "ACME", "a", "acme/../bright-floors", "acme-hvac.json"):
+        assert not reg.knows(bad), bad
+    with pytest.raises(VaultError):
+        reg.for_client("../etc")
+    assert fake.logins == 0
 
 
 def _sign(token, url, params):

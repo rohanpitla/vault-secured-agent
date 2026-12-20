@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -17,6 +18,9 @@ from pathlib import Path
 import httpx
 
 RENEW_MARGIN_SECONDS = 60  # log in again this long before the token expires
+
+# Same rule as scripts/lib.sh: client ids become file names and Vault paths.
+CLIENT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")
 
 
 class VaultError(RuntimeError):
@@ -85,7 +89,17 @@ class VaultRegistry:
         self._clients: dict[str, ClientVault] = {}
         self._lock = threading.Lock()
 
+    def knows(self, client_id: str) -> bool:
+        """True only for a well-formed id that has an AppRole file on disk.
+
+        Checked before any Vault call, so a request for an unknown or malformed
+        client never reaches Vault.
+        """
+        return bool(CLIENT_ID_RE.match(client_id)) and (Path(self.approle_dir) / f"{client_id}.json").is_file()
+
     def for_client(self, client_id: str) -> ClientVault:
+        if not CLIENT_ID_RE.match(client_id):
+            raise VaultError("malformed client id")
         with self._lock:
             if client_id not in self._clients:
                 self._clients[client_id] = ClientVault(client_id, self.vault_addr,

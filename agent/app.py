@@ -86,6 +86,8 @@ def send_sms(twilio: dict, to: str, body: str) -> None:
 def _secrets(client_id: str) -> tuple[dict, dict, dict]:
     if vaults is None:
         raise HTTPException(status_code=503, detail="vault not configured")
+    if not vaults.knows(client_id):
+        raise HTTPException(status_code=404, detail="unknown client")
     v = vaults.for_client(client_id)
     try:
         return v.read("twilio"), v.read("llm"), v.read("limits")
