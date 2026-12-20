@@ -18,7 +18,7 @@ v() {
 
 require_token() {
   if [[ -z "${VAULT_TOKEN:-}" ]]; then
-    echo "VAULT_TOKEN is not set. Export an admin token first (see README, 'Admin access')." >&2
+    echo "VAULT_TOKEN is not set. Export an admin token first (see README, 'Deploy on a VPS')." >&2
     exit 1
   fi
 }
