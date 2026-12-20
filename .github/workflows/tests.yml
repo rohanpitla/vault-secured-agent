@@ -11,8 +11,8 @@ jobs:
   unit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - run: pip install -r requirements-dev.txt
@@ -23,20 +23,22 @@ jobs:
     # admin without root, address binding, audit log.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: ./tests/isolation_test.sh
 
   deploy:
     # The full docker compose deployment, as the README describes it.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - run: ./tests/deploy_test.sh
+      - uses: actions/checkout@v7
+      # Root, as on a real server: add-client.sh hands each credentials
+      # file to the agent's uid 10001.
+      - run: sudo -E env "PATH=$PATH" ./tests/deploy_test.sh
 
   security:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0   # scan every commit, not just the latest
       - name: Known vulnerabilities in pinned dependencies
