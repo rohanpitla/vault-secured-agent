@@ -4,7 +4,8 @@
 #   2. client A's agent is denied client B's keys
 #   3. agent tokens expire after 15 minutes
 #   4. a rotated secret_id kills the old one
-#   5. the audit log records every access without storing secret values in clear
+#   5. a copied credentials file is refused from outside the agent's network
+#   6. the audit log records every access without storing secret values in clear
 #
 #   ./tests/isolation_test.sh
 set -euo pipefail
@@ -31,7 +32,10 @@ cat > "$TMP/bin/vault" <<EOF
 exec docker exec -i -e VAULT_ADDR=http://127.0.0.1:8200 -e VAULT_TOKEN="\$VAULT_TOKEN" $NAME vault "\$@"
 EOF
 chmod +x "$TMP/bin/vault"
-export PATH="$TMP/bin:$PATH" VAULT_CLI=local VAULT_TOKEN=root APPROLE_DIR_HOST="$TMP/approle"
+# This test logs in from the host, which Vault sees as the Docker bridge network.
+# Requests made from inside the Vault container (127.0.0.1) are "somewhere else".
+BRIDGE_CIDR=$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Subnet}}')
+export PATH="$TMP/bin:$PATH" VAULT_CLI=local VAULT_TOKEN=root APPROLE_DIR_HOST="$TMP/approle" AGENT_CIDRS="$BRIDGE_CIDR"
 
 "$ROOT/scripts/bootstrap.sh" >/dev/null
 for c in client-a client-b; do
@@ -58,6 +62,11 @@ read -r OLD_TOKEN _ < <(login "$TMP/old-a.json")
 read -r NEW_TOKEN _ < <(login "$TMP/approle/client-a.json")
 [[ "$OLD_TOKEN" == NONE ]] && pass "old secret_id is dead after rotation" || fail "old secret_id still works"
 [[ "$NEW_TOKEN" != NONE ]] && pass "new secret_id works" || fail "new secret_id login"
+
+# Same valid credentials, presented from an address outside AGENT_CIDRS.
+STOLEN=$(docker exec -i "$NAME" sh -c 'wget -qO- --post-data="$(cat)" http://127.0.0.1:8200/v1/auth/approle/login 2>/dev/null' \
+  < "$TMP/approle/client-a.json" || true)
+[[ "$STOLEN" != *client_token* ]] && pass "credentials refused from outside the agent's network" || fail "login worked from an unbound address"
 
 AUDIT=$(docker exec "$NAME" cat /vault/logs/audit.log)
 echo "$AUDIT" | grep -q 'clients/data/client-b/llm' && pass "audit log recorded the denied cross-client attempt" || fail "audit entry missing"

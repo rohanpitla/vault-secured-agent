@@ -26,11 +26,18 @@ services:
     ports:
       - "127.0.0.1:8080:8080"   # put Caddy/Nginx with TLS in front; Twilio webhooks hit that
     depends_on: [vault]
-    networks: [internal]
+    networks:
+      internal:
+        # Fixed address: Vault only accepts this client's AppRole login and
+        # tokens from here (AGENT_CIDRS in scripts/add-client.sh).
+        ipv4_address: 172.28.0.10
     restart: unless-stopped
 
 networks:
-  internal: {}
+  internal:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
 
 volumes:
   vault-data: {}
