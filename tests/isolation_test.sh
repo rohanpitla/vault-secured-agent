@@ -63,6 +63,24 @@ read -r NEW_TOKEN _ < <(login "$TMP/approle/client-a.json")
 [[ "$OLD_TOKEN" == NONE ]] && pass "old secret_id is dead after rotation" || fail "old secret_id still works"
 [[ "$NEW_TOKEN" != NONE ]] && pass "new secret_id works" || fail "new secret_id login"
 
+# Day-to-day admin without root: issue an admin token, revoke root, then run
+# the full client lifecycle with the admin token only.
+ADMIN=$("$ROOT/scripts/create-admin-token.sh")
+VAULT_TOKEN=root vault token revoke -self >/dev/null
+vault token lookup >/dev/null 2>&1 && fail "root token still works after revoke" || pass "root token revoked; admin token takes over"
+export VAULT_TOKEN="$ADMIN"
+if "$ROOT/scripts/add-client.sh" client-c >/dev/null \
+   && vault kv put -mount=clients client-c/llm api_key=sk-c >/dev/null \
+   && "$ROOT/scripts/rotate-secret-id.sh" client-c >/dev/null \
+   && echo client-c | "$ROOT/scripts/offboard-client.sh" client-c >/dev/null \
+   && ! vault kv get -mount=clients client-c/llm >/dev/null 2>&1; then
+  pass "admin token onboards, rotates and offboards a client"
+else
+  fail "client lifecycle with the admin token"
+fi
+vault policy write evil - <<<'path "*" { capabilities = ["sudo","read","update","create","delete","list"] }' >/dev/null 2>&1 \
+  && fail "admin token could write an arbitrary policy" || pass "admin token cannot grant itself new powers"
+
 # Same valid credentials, presented from an address outside AGENT_CIDRS.
 STOLEN=$(docker exec -i "$NAME" sh -c 'wget -qO- --post-data="$(cat)" http://127.0.0.1:8200/v1/auth/approle/login 2>/dev/null' \
   < "$TMP/approle/client-a.json" || true)
