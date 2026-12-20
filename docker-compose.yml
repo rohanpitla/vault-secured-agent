@@ -7,7 +7,7 @@ services:
       VAULT_ADDR: http://127.0.0.1:8200
     volumes:
       - ./vault/config.hcl:/vault/config/config.hcl:ro
-      - vault-data:/vault/data
+      - vault-data:/vault/file
       - vault-audit:/vault/logs
     networks: [internal]
     restart: unless-stopped

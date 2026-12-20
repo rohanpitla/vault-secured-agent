@@ -2,7 +2,7 @@
 # Integrated (Raft) storage keeps everything in one container with no external database.
 
 storage "raft" {
-  path    = "/vault/data"
+  path    = "/vault/file"  # exists in the official image, owned by the vault user
   node_id = "setova-vault-1"
 }
 
