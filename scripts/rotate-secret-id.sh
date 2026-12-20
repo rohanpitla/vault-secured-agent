@@ -13,8 +13,7 @@ OLD_ACCESSORS=$(v list -format=json "auth/approle/role/$CLIENT/secret-id" 2>/dev
 
 ROLE_ID=$(v read -field=role_id "auth/approle/role/$CLIENT/role-id")
 NEW_SECRET_ID=$(v write -f -field=secret_id "auth/approle/role/$CLIENT/secret-id")
-umask 077
-printf '{"role_id": "%s", "secret_id": "%s"}\n' "$ROLE_ID" "$NEW_SECRET_ID" > "$APPROLE_DIR/$CLIENT.json"
+write_creds "$CLIENT" "$ROLE_ID" "$NEW_SECRET_ID"
 
 for acc in $OLD_ACCESSORS; do
   v write "auth/approle/role/$CLIENT/secret-id-accessor/destroy" secret_id_accessor="$acc" >/dev/null

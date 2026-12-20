@@ -30,3 +30,22 @@ valid_client() {
     exit 1
   }
 }
+
+write_creds() {
+  # write_creds <client> <role_id> <secret_id>
+  # Written to a temp file and moved into place, so the agent never reads a
+  # half-written file during rotation. Mode 600, owned by the agent
+  # container's user (uid 10001) so it can read the file and nobody else can.
+  local file="$APPROLE_DIR/$1.json" tmp
+  mkdir -p "$APPROLE_DIR"
+  tmp=$(umask 077; mktemp "$APPROLE_DIR/.tmp.XXXXXX")
+  printf '{"role_id": "%s", "secret_id": "%s"}\n' "$2" "$3" > "$tmp"
+  if [[ "${VAULT_CLI:-docker}" != "local" ]]; then
+    chown "${AGENT_UID:-10001}" "$tmp" || {
+      rm -f "$tmp"
+      echo "Could not hand $file to the agent's user (uid ${AGENT_UID:-10001}). Run this script with sudo." >&2
+      exit 1
+    }
+  fi
+  mv "$tmp" "$file"
+}

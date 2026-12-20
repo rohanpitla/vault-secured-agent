@@ -26,12 +26,10 @@ v write "auth/approle/role/$CLIENT" \
 ROLE_ID=$(v read -field=role_id "auth/approle/role/$CLIENT/role-id")
 SECRET_ID=$(v write -f -field=secret_id "auth/approle/role/$CLIENT/secret-id")
 
-mkdir -p "$APPROLE_DIR"
-umask 077
-printf '{"role_id": "%s", "secret_id": "%s"}\n' "$ROLE_ID" "$SECRET_ID" > "$APPROLE_DIR/$CLIENT.json"
+write_creds "$CLIENT" "$ROLE_ID" "$SECRET_ID"
 
 echo "Client '$CLIENT' added."
 echo "  policy:     $POLICY (read-only: clients/$CLIENT/*)"
 echo "  approle:    auth/approle/role/$CLIENT (token TTL 15m, secret_id TTL 30d, usable only from $AGENT_CIDRS)"
-echo "  creds file: $APPROLE_DIR/$CLIENT.json (mode 600)"
+echo "  creds file: $APPROLE_DIR/$CLIENT.json (mode 600, readable only by the agent)"
 echo "Next: ./scripts/put-secret.sh $CLIENT twilio  and  ./scripts/put-secret.sh $CLIENT llm"
