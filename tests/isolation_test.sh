@@ -41,13 +41,13 @@ done
 
 login() {  # prints a token for the given client's AppRole file
   curl -s -X POST "http://127.0.0.1:$PORT/v1/auth/approle/login" -d @"$1" \
-    | python3 -c 'import sys,json;a=json.load(sys.stdin).get("auth") or {};print(a.get("client_token",""), a.get("lease_duration",0))'
+    | python3 -c 'import sys,json;a=json.load(sys.stdin).get("auth") or {};print(a.get("client_token") or "NONE", a.get("lease_duration",0))'
 }
 read_status() { curl -s -o /dev/null -w '%{http_code}' -H "X-Vault-Token: $1" "http://127.0.0.1:$PORT/v1/clients/data/$2/llm"; }
 
 echo "Running checks:"
 read -r TOKEN_A TTL_A < <(login "$TMP/approle/client-a.json")
-[[ -n "$TOKEN_A" ]] && pass "client-a logs in with its AppRole" || fail "client-a login"
+[[ "$TOKEN_A" != NONE ]] && pass "client-a logs in with its AppRole" || fail "client-a login"
 [[ "$(read_status "$TOKEN_A" client-a)" == 200 ]] && pass "client-a reads its own keys" || fail "client-a own read"
 [[ "$(read_status "$TOKEN_A" client-b)" == 403 ]] && pass "client-a is DENIED client-b's keys" || fail "cross-client read was not denied"
 [[ "$TTL_A" == 900 ]] && pass "agent token expires in 15 minutes (ttl=${TTL_A}s)" || fail "unexpected token ttl $TTL_A"
@@ -56,8 +56,8 @@ cp "$TMP/approle/client-a.json" "$TMP/old-a.json"
 "$ROOT/scripts/rotate-secret-id.sh" client-a >/dev/null
 read -r OLD_TOKEN _ < <(login "$TMP/old-a.json")
 read -r NEW_TOKEN _ < <(login "$TMP/approle/client-a.json")
-[[ -z "$OLD_TOKEN" ]] && pass "old secret_id is dead after rotation" || fail "old secret_id still works"
-[[ -n "$NEW_TOKEN" ]] && pass "new secret_id works" || fail "new secret_id login"
+[[ "$OLD_TOKEN" == NONE ]] && pass "old secret_id is dead after rotation" || fail "old secret_id still works"
+[[ "$NEW_TOKEN" != NONE ]] && pass "new secret_id works" || fail "new secret_id login"
 
 AUDIT=$(docker exec "$NAME" cat /vault/logs/audit.log)
 echo "$AUDIT" | grep -q 'clients/data/client-b/llm' && pass "audit log recorded the denied cross-client attempt" || fail "audit entry missing"
