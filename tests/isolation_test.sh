@@ -69,8 +69,8 @@ STOLEN=$(docker exec -i "$NAME" sh -c 'wget -qO- --post-data="$(cat)" http://127
 [[ "$STOLEN" != *client_token* ]] && pass "credentials refused from outside the agent's network" || fail "login worked from an unbound address"
 
 AUDIT=$(docker exec "$NAME" cat /vault/logs/audit.log)
-echo "$AUDIT" | grep -q 'clients/data/client-b/llm' && pass "audit log recorded the denied cross-client attempt" || fail "audit entry missing"
-echo "$AUDIT" | grep -q 'sk-client-a-do-not-leak' && fail "secret value stored in clear in audit log" || pass "audit log holds no secret values in clear"
+grep -q 'clients/data/client-b/llm' <<<"$AUDIT" && pass "audit log recorded the denied cross-client attempt" || fail "audit entry missing"
+grep -q 'sk-client-a-do-not-leak' <<<"$AUDIT" && fail "secret value stored in clear in audit log" || pass "audit log holds no secret values in clear"
 
 echo
 [[ $FAILED == 0 ]] && echo "ALL CHECKS PASSED" || { echo "SOME CHECKS FAILED"; exit 1; }
