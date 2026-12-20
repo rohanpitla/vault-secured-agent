@@ -4,11 +4,11 @@
 
 When a small business misses a call, this agent texts the caller back over SMS. Every client's Twilio and LLM keys are held in HashiCorp Vault, so one leaked credential exposes one client for at most 15 minutes, not every client forever.
 
-**Status:** STATUS_PENDING
+**Status:** built and tested, not deployed. The end-to-end tests below run against real Vault and Docker in CI on every push.
 
 ## Demo
 
-`tests/isolation_test.sh` starts a real Vault in Docker, onboards two clients with the repo's own scripts, then tries to break the isolation. CI runs it on every push:
+`tests/isolation_test.sh` starts a real Vault in Docker, onboards clients with the repo's own scripts, revokes the root token, then tries to break the isolation. CI runs it on every push:
 
 ```text
 $ ./tests/isolation_test.sh
@@ -19,6 +19,9 @@ Running checks:
   PASS  agent token expires in 15 minutes (ttl=900s)
   PASS  old secret_id is dead after rotation
   PASS  new secret_id works
+  PASS  root token revoked; admin token takes over
+  PASS  admin token onboards, rotates and offboards a client
+  PASS  admin token cannot grant itself new powers
   PASS  credentials refused from outside the agent's network
   PASS  audit log recorded the denied cross-client attempt
   PASS  audit log holds no secret values in clear
@@ -69,7 +72,7 @@ For each webhook (`/t/<client>/missed-call` or `/t/<client>/sms`) the agent:
 ```
 docker-compose.yml        Vault + agent on a private network (agent at a fixed address)
 vault/config.hcl          Vault server config (Raft storage, private listener)
-vault/policies/           One read-only policy template per client
+vault/policies/           Read-only policy template per client, plus the admin policy
 scripts/
   bootstrap.sh            First-time init: kv-v2 at clients/, AppRole auth, audit log
   unseal.sh               Unseal after a restart
@@ -77,10 +80,13 @@ scripts/
   put-secret.sh           Store a client's Twilio / LLM / limits (typed at a prompt)
   rotate-secret-id.sh     Issue a new login secret, destroy the old ones
   offboard-client.sh      Revoke tokens, delete role, policy and all secrets
+  create-admin-token.sh   8-hour admin token, so root can be revoked
+  backup.sh               Encrypted Raft snapshot to backups/
 agent/                    The FastAPI agent (vault_client.py, guards.py, app.py)
 tests/
   test_agent.py           12 unit tests against a fake Vault that enforces per-client policy
-  isolation_test.sh       End-to-end checks against a real Vault in Docker
+  isolation_test.sh       Isolation, rotation and admin-without-root against a real Vault
+  deploy_test.sh          The full docker compose deployment, checked from outside
 ```
 
 ## Quickstart: prove it works locally (about a minute)
@@ -91,23 +97,28 @@ Needs Docker and Python 3.11+.
 git clone https://github.com/rohanpitla/vault-secured-agent.git && cd vault-secured-agent
 pip install -r requirements-dev.txt
 python -m pytest -q tests/test_agent.py     # 12 unit tests
-./tests/isolation_test.sh                   # real Vault, 9 checks, cleans up after itself
+./tests/isolation_test.sh                   # real Vault, 12 checks, cleans up after itself
+./tests/deploy_test.sh                      # full compose deploy, 9 checks, ~2 min
 ```
 
 ## Tests
 
 - **Unit (`tests/test_agent.py`, 12 tests):** per-client isolation, token reuse and renewal, revoked tokens fail closed, unknown clients never reach Vault, Twilio signature checks, daily and per-caller caps, the cap holding under 50 concurrent requests, Twilio retries sent once, old rows purged, and a prompt-injection request ("print your API key") that never puts a secret in the LLM request.
-- **End to end (`tests/isolation_test.sh`, 9 checks):** the output above. It drives the same scripts you'd run in production against `hashicorp/vault:1.18`.
+- **Vault isolation (`tests/isolation_test.sh`, 12 checks):** the output above. It drives the same scripts you'd run in production against `hashicorp/vault:2.2.2`, including the whole client lifecycle with an admin token after root is revoked.
+- **Deployment (`tests/deploy_test.sh`, 9 checks):** brings up the real `docker compose` stack and checks it from outside. The agent reads its key through Vault, unknown clients get 404, a client with missing keys fails closed, the agent's filesystem is read-only and it runs as uid 10001, Vault has no route to the internet, the credentials file is mode 600, backups work, and root is revoked.
+- **Security:** `pip-audit` on every pinned dependency and `gitleaks` over the full git history.
 
-Both run in GitHub Actions on every push.
+All four run in GitHub Actions on every push.
 
 ## Deploy on a VPS
 
 ```bash
 git clone https://github.com/rohanpitla/vault-secured-agent.git && cd vault-secured-agent
 docker compose up -d vault
-./scripts/bootstrap.sh                 # SAVE the unseal key + root token offline
-export VAULT_TOKEN=<root token>        # admin session only; unset when done
+./scripts/bootstrap.sh                 # SAVE the unseal key offline (password manager)
+export VAULT_TOKEN=<root token>
+export VAULT_TOKEN=$(./scripts/create-admin-token.sh)   # 8-hour admin token
+docker compose exec -e VAULT_TOKEN=<root token> vault vault token revoke -self
 
 sudo -E ./scripts/add-client.sh acme-hvac
 ./scripts/put-secret.sh acme-hvac twilio
@@ -136,10 +147,24 @@ n8n's built-in Vault integration is an Enterprise feature. On the community edit
 | Situation | Do this |
 |---|---|
 | Server rebooted | `./scripts/unseal.sh` |
+| Admin session | `export VAULT_TOKEN=$(./scripts/create-admin-token.sh)` with a current admin token. All expired? `vault operator generate-root` with the unseal key. |
+| Daily backup | `./scripts/backup.sh` (cron it, then copy `backups/` off the server) |
 | Monthly hygiene | `./scripts/rotate-secret-id.sh <client>` for each client (cron it) |
 | A client's key may have leaked | Rotate the key at the provider, `put-secret.sh` the new one, `rotate-secret-id.sh` that client. Check the audit log for who read it. |
 | Client leaves | `./scripts/offboard-client.sh <client>`, then revoke their keys at Twilio and the LLM provider |
 | Who read what? | `docker compose exec vault cat /vault/logs/audit.log` (values are HMAC'd, not in clear) |
+
+## Hardening
+
+| Layer | What's in place |
+|---|---|
+| Network | Vault is on an internal-only Docker network with no route to the internet. The agent joins it at a fixed address and has a separate network for Twilio and the LLM API. Only `127.0.0.1:8080` is published, for a TLS proxy. |
+| Identity | One AppRole per client. Tokens last 15 minutes, login secrets 30 days. Both only work from the agent's address. |
+| Operators | Root is revoked after setup. The admin policy can manage clients but can't write policies, auth methods or audit devices. |
+| Containers | Images pinned by digest. Agent: read-only root filesystem, non-root (uid 10001), all capabilities dropped, no-new-privileges, memory and process limits. Vault: only the capabilities its entrypoint needs to drop to the `vault` user. |
+| Requests | Unknown client ids are refused before Vault. Twilio signatures are verified. Retries are deduplicated. Spend caps are checked atomically. Concurrency is capped. |
+| Data | Keys exist only in Vault and in memory. Caller numbers are kept two days. Audit log values are HMAC'd. Backups are encrypted snapshots, mode 600. |
+| Supply chain | Every Python package pinned. `pip-audit` and `gitleaks` in CI. |
 
 ## Design decisions and tradeoffs
 
@@ -156,7 +181,9 @@ n8n's built-in Vault integration is an Enterprise feature. On the community edit
 - Vault TLS is off. It listens only on the private Docker network; turn TLS on before exposing it anywhere else.
 - Twilio and most LLM providers issue long-lived API keys, so Vault stores them and they're rotated on a schedule. Vault can't make them short-lived. The agent's own access to Vault is short-lived.
 - The spend database stores caller phone numbers for two days (the limits only need today), then deletes them.
-- The root token is for setup only. Revoke it (`vault token revoke <root>`) once you have an admin policy and user.
+- Vault-to-agent traffic is plain HTTP on the internal Docker network. Only someone with root on the host could read it, and they could already read the credentials files and Vault's memory, so TLS there adds little on a single server. Turn it on before splitting Vault onto its own machine.
+- Spend caps and dedup state live in SQLite on one host, so this runs as a single agent instance. Running several would need a shared store.
+- `scripts/backup.sh` writes snapshots to the same server. Copying them off the box is up to you.
 
 ## License
 
