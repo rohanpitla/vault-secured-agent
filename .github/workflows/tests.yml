@@ -19,8 +19,29 @@ jobs:
       - run: python -m pytest -q tests/test_agent.py
 
   vault-isolation:
-    # Starts a real HashiCorp Vault in Docker and runs tests/isolation_test.sh.
+    # A real HashiCorp Vault in Docker: per-client isolation, rotation,
+    # admin without root, address binding, audit log.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: ./tests/isolation_test.sh
+
+  deploy:
+    # The full docker compose deployment, as the README describes it.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./tests/deploy_test.sh
+
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # scan every commit, not just the latest
+      - name: Known vulnerabilities in pinned dependencies
+        run: pipx run pip-audit==2.10.1 -r agent/requirements.txt
+      - name: Secrets anywhere in git history
+        run: |
+          curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_x64.tar.gz | tar xz gitleaks
+          ./gitleaks detect --source . --redact --verbose
