@@ -1,15 +1,29 @@
+# Two networks:
+#   vault-net  internal only: Vault and the agent, no route to the internet.
+#   egress     the agent's way out to Twilio and the LLM API, and the
+#              published port Caddy/Nginx forwards webhooks to.
 services:
   vault:
-    image: hashicorp/vault:1.18
+    image: hashicorp/vault:2.2.2@sha256:dfa48c2fa2b0099ccb47681ec5c4804bf5aec9d6879ecfee07ad4b92a5427ad6
     command: server
-    cap_add: [IPC_LOCK]
     environment:
       VAULT_ADDR: http://127.0.0.1:8200
     volumes:
       - ./vault/config.hcl:/vault/config/config.hcl:ro
       - vault-data:/vault/file
       - vault-audit:/vault/logs
-    networks: [internal]
+    networks: [vault-net]
+    # The entrypoint starts as root only to fix volume ownership, then drops to
+    # the vault user. These are the only capabilities that needs.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETUID, SETGID, DAC_OVERRIDE, FOWNER]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      # 200 = unsealed and active. Sealed (503) or uninitialized (501) shows as unhealthy.
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8200/v1/sys/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     restart: unless-stopped
 
   agent:
@@ -27,17 +41,31 @@ services:
       - "127.0.0.1:8080:8080"   # put Caddy/Nginx with TLS in front; Twilio webhooks hit that
     depends_on: [vault]
     networks:
-      internal:
-        # Fixed address: Vault only accepts this client's AppRole login and
+      vault-net:
+        # Fixed address: Vault only accepts each client's AppRole login and
         # tokens from here (AGENT_CIDRS in scripts/add-client.sh).
         ipv4_address: 172.28.0.10
+      egress: {}
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    pids_limit: 128
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     restart: unless-stopped
 
 networks:
-  internal:
+  vault-net:
+    internal: true
     ipam:
       config:
         - subnet: 172.28.0.0/24
+  egress: {}
 
 volumes:
   vault-data: {}
