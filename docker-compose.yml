@@ -1,0 +1,38 @@
+services:
+  vault:
+    image: hashicorp/vault:1.18
+    command: server
+    cap_add: [IPC_LOCK]
+    environment:
+      VAULT_ADDR: http://127.0.0.1:8200
+    volumes:
+      - ./vault/config.hcl:/vault/config/config.hcl:ro
+      - vault-data:/vault/data
+      - vault-audit:/vault/logs
+    networks: [internal]
+    restart: unless-stopped
+
+  agent:
+    build: ./agent
+    environment:
+      VAULT_ADDR: http://vault:8200
+      APPROLE_DIR: /run/approle
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL}
+    volumes:
+      # One role_id/secret_id pair per client, written by scripts/add-client.sh.
+      # These are the only credentials on disk, and they expire on a schedule.
+      - ./secrets/approle:/run/approle:ro
+      - agent-state:/data
+    ports:
+      - "127.0.0.1:8080:8080"   # put Caddy/Nginx with TLS in front; Twilio webhooks hit that
+    depends_on: [vault]
+    networks: [internal]
+    restart: unless-stopped
+
+networks:
+  internal: {}
+
+volumes:
+  vault-data: {}
+  vault-audit: {}
+  agent-state: {}

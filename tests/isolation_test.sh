@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# End-to-end proof against a REAL Vault server (Docker needed, ~30 seconds):
+#   1. client A's agent can read client A's keys
+#   2. client A's agent is denied client B's keys
+#   3. agent tokens expire after 15 minutes
+#   4. a rotated secret_id kills the old one
+#   5. the audit log records every access without storing secret values in clear
+#
+#   ./tests/isolation_test.sh
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+NAME=vault-iso-test
+PORT=18200
+TMP=$(mktemp -d)
+pass() { echo "  PASS  $1"; }
+fail() { echo "  FAIL  $1"; FAILED=1; }
+FAILED=0
+
+cleanup() { docker rm -f "$NAME" >/dev/null 2>&1 || true; rm -rf "$TMP"; }
+trap cleanup EXIT
+
+echo "Starting a throwaway Vault (dev mode)..."
+docker run -d --name "$NAME" --cap-add IPC_LOCK -p 127.0.0.1:$PORT:8200 \
+  -e VAULT_DEV_ROOT_TOKEN_ID=root hashicorp/vault:1.18 >/dev/null
+for _ in $(seq 1 30); do curl -sf "http://127.0.0.1:$PORT/v1/sys/health" >/dev/null && break; sleep 1; done
+
+# Route the repo's scripts to this container.
+mkdir -p "$TMP/bin"
+cat > "$TMP/bin/vault" <<EOF
+#!/usr/bin/env bash
+exec docker exec -i -e VAULT_ADDR=http://127.0.0.1:8200 -e VAULT_TOKEN="\$VAULT_TOKEN" $NAME vault "\$@"
+EOF
+chmod +x "$TMP/bin/vault"
+export PATH="$TMP/bin:$PATH" VAULT_CLI=local VAULT_TOKEN=root APPROLE_DIR_HOST="$TMP/approle"
+
+"$ROOT/scripts/bootstrap.sh" >/dev/null
+for c in client-a client-b; do
+  "$ROOT/scripts/add-client.sh" "$c" >/dev/null
+  vault kv put -mount=clients "$c/llm" api_key="sk-$c-do-not-leak" >/dev/null
+done
+
+login() {  # prints a token for the given client's AppRole file
+  curl -s -X POST "http://127.0.0.1:$PORT/v1/auth/approle/login" -d @"$1" \
+    | python3 -c 'import sys,json;a=json.load(sys.stdin).get("auth") or {};print(a.get("client_token",""), a.get("lease_duration",0))'
+}
+read_status() { curl -s -o /dev/null -w '%{http_code}' -H "X-Vault-Token: $1" "http://127.0.0.1:$PORT/v1/clients/data/$2/llm"; }
+
+echo "Running checks:"
+read -r TOKEN_A TTL_A < <(login "$TMP/approle/client-a.json")
+[[ -n "$TOKEN_A" ]] && pass "client-a logs in with its AppRole" || fail "client-a login"
+[[ "$(read_status "$TOKEN_A" client-a)" == 200 ]] && pass "client-a reads its own keys" || fail "client-a own read"
+[[ "$(read_status "$TOKEN_A" client-b)" == 403 ]] && pass "client-a is DENIED client-b's keys" || fail "cross-client read was not denied"
+[[ "$TTL_A" == 900 ]] && pass "agent token expires in 15 minutes (ttl=${TTL_A}s)" || fail "unexpected token ttl $TTL_A"
+
+cp "$TMP/approle/client-a.json" "$TMP/old-a.json"
+"$ROOT/scripts/rotate-secret-id.sh" client-a >/dev/null
+read -r OLD_TOKEN _ < <(login "$TMP/old-a.json")
+read -r NEW_TOKEN _ < <(login "$TMP/approle/client-a.json")
+[[ -z "$OLD_TOKEN" ]] && pass "old secret_id is dead after rotation" || fail "old secret_id still works"
+[[ -n "$NEW_TOKEN" ]] && pass "new secret_id works" || fail "new secret_id login"
+
+AUDIT=$(docker exec "$NAME" cat /vault/logs/audit.log)
+echo "$AUDIT" | grep -q 'clients/data/client-b/llm' && pass "audit log recorded the denied cross-client attempt" || fail "audit entry missing"
+echo "$AUDIT" | grep -q 'sk-client-a-do-not-leak' && fail "secret value stored in clear in audit log" || pass "audit log holds no secret values in clear"
+
+echo
+[[ $FAILED == 0 ]] && echo "ALL CHECKS PASSED" || { echo "SOME CHECKS FAILED"; exit 1; }
