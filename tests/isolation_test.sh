@@ -22,7 +22,7 @@ trap cleanup EXIT
 
 echo "Starting a throwaway Vault (dev mode)..."
 docker run -d --name "$NAME" --cap-add IPC_LOCK -p 127.0.0.1:$PORT:8200 \
-  -e VAULT_DEV_ROOT_TOKEN_ID=root hashicorp/vault:1.18 >/dev/null
+  -e VAULT_DEV_ROOT_TOKEN_ID=root hashicorp/vault:2.2.2 >/dev/null
 for _ in $(seq 1 30); do curl -sf "http://127.0.0.1:$PORT/v1/sys/health" >/dev/null && break; sleep 1; done
 
 # Route the repo's scripts to this container.
