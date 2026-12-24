@@ -7,10 +7,11 @@ Twilio calls two webhooks per client:
 For each request the agent:
   1. logs in to Vault as that client (AppRole, 15-minute token) and reads that client's secrets only
   2. verifies the request really came from Twilio, using the client's auth token from Vault
-  3. drops Twilio retries of an event it already handled, then checks the
-     client's daily SMS cap and the per-caller daily limit
-  4. asks the LLM for a reply; the prompt holds the customer's words and business name, never a key
-  5. sends the reply through Twilio and alerts the owner on anything unusual
+  3. drops Twilio retries of an event it already handled
+  4. stores opt-outs, and never texts someone who has opted out
+  5. asks the LLM for a reply; the prompt holds the customer's words and business name, never a key
+  6. checks the client's daily SMS cap and the per-caller daily limit
+  7. sends the reply through Twilio, or alerts the owner if a limit is hit
 """
 from __future__ import annotations
 
@@ -21,7 +22,7 @@ from pathlib import Path
 import httpx
 from fastapi import FastAPI, HTTPException, Request, Response
 
-from guards import SpendGuard, twilio_signature_valid
+from guards import SpendGuard, is_opt_in, is_opt_out, twilio_confirms_opt_out, twilio_signature_valid
 from vault_client import VaultError, VaultRegistry
 
 log = logging.getLogger("agent")
@@ -107,7 +108,12 @@ def _secrets(client_id: str) -> tuple[dict, dict, dict]:
         raise HTTPException(status_code=503, detail="credentials unavailable")
 
 
-def _send_guarded(client_id: str, twilio: dict, limits: dict, caller: str, body: str) -> None:
+def _send_guarded(client_id: str, twilio: dict, limits: dict, caller: str, body: str,
+                  *, confirms_opt_out: bool = False) -> None:
+    # Checked here too, because an opt-out can arrive while the LLM is writing a reply.
+    if guard.opted_out(client_id, caller) and not confirms_opt_out:
+        log.info("skipped send to opted-out caller client=%s", client_id)
+        return
     ok, reason = guard.reserve(client_id, caller, int(limits.get("daily_sms_cap", 50)))
     if not ok:
         log.warning("blocked send client=%s reason=%s", client_id, reason)
@@ -128,7 +134,7 @@ async def missed_call(client_id: str, request: Request):
         return _empty_twiml()
     business = limits.get("business_name", "our team")
     opener = (f"Hi, this is {business}. Sorry we missed your call! "
-              "What can we help you with: a quote, scheduling, or a question?")
+              "What can we help you with: a quote, scheduling, or a question? Reply STOP to opt out.")
     _send_guarded(client_id, twilio, limits, form["From"], opener)
     return _empty_twiml()
 
@@ -139,12 +145,28 @@ async def inbound_sms(client_id: str, request: Request):
     form = await _verified_form(request, client_id, twilio)
     if _is_retry(client_id, form):
         return _empty_twiml()
+    caller, body, business = form["From"], form.get("Body", ""), limits.get("business_name", "our team")
+    if is_opt_in(body):
+        guard.opt_in(client_id, caller)  # Twilio sends the welcome-back text
+        return _empty_twiml()
+    if guard.opted_out(client_id, caller):
+        return _empty_twiml()
+    if is_opt_out(body):
+        guard.opt_out(client_id, caller)  # stored first, so a failed confirmation can't lose it
+        if not twilio_confirms_opt_out(body):
+            try:
+                _send_guarded(client_id, twilio, limits, caller,
+                              f"You won't get any more texts from {business}. Reply START to undo.",
+                              confirms_opt_out=True)
+            except httpx.HTTPError:
+                log.exception("opt-out confirmation failed client=%s", client_id)
+        return _empty_twiml()
     try:
-        reply = llm_reply(llm["api_key"], limits.get("business_name", "our team"), form.get("Body", ""))
+        reply = llm_reply(llm["api_key"], business, body)
     except httpx.HTTPError:
         log.exception("llm call failed client=%s", client_id)
         reply = "Thanks! The owner will reach out shortly."
-    _send_guarded(client_id, twilio, limits, form["From"], reply)
+    _send_guarded(client_id, twilio, limits, caller, reply)
     return _empty_twiml()
 
 

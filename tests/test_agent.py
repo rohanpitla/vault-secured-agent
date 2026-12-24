@@ -14,7 +14,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "agent"))
 
-from guards import SpendGuard, twilio_signature_valid  # noqa: E402
+from guards import SpendGuard, is_opt_out, twilio_signature_valid  # noqa: E402
 from vault_client import ClientVault, VaultError, VaultRegistry  # noqa: E402
 
 SECRETS = {
@@ -223,3 +223,103 @@ def test_secrets_never_reach_the_model(vault, monkeypatch, tmp_path):
     logins = fake.logins
     assert c.post("/t/not-a-client/sms", data=params).status_code == 404
     assert fake.logins == logins
+
+
+@pytest.mark.parametrize("text", [
+    "STOP", "stop", " Stop. ", "STOP!!", "Quit", "END", "revoke", "OPT OUT", "opt-out", "OptOut", "CANCEL",
+    "unsubscribe", "STOPALL", "please stop", "please stop texting me", "Don\u2019t text me again",
+    "wrong number, dont text me again", "take me off your list", "no more texts please",
+    "I don't want any more messages", "no me manden mas mensajes",
+])
+def test_opt_out_is_recognised(text):
+    assert is_opt_out(text)
+
+
+@pytest.mark.parametrize("text", [
+    "", "can you stop by at 5 today?", "the water won't stop running", "please stop the leak",
+    "I need to cancel my appointment for Friday", "at the end of the day", "start",
+    "don't text my husband, text me", "did you get any more messages from my landlord?",
+    "is there a cancel fee?",
+    "you guys never text me back", "if you don't text me back I'll call someone else",
+])
+def test_customers_are_not_opted_out(text):
+    assert not is_opt_out(text)
+
+
+@pytest.fixture
+def texting(vault, monkeypatch, tmp_path):
+    """The real webhooks with fake Vault, LLM and Twilio. Returns (text, call, sent, llm_calls)."""
+    _, d, vhttp = vault
+    monkeypatch.setenv("STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://agent.example.com")
+    import importlib
+
+    import app as app_module
+    importlib.reload(app_module)
+    app_module.vaults = VaultRegistry("http://vault:8200", str(d), vhttp)
+    monkeypatch.setitem(SECRETS["acme-hvac"]["limits"], "daily_sms_cap", "50")
+    sent, llm_calls = [], []
+
+    def outbound(request: httpx.Request):
+        if request.url.host == "api.anthropic.com":
+            llm_calls.append(request)
+            return httpx.Response(200, json={"content": [{"text": "When can we call you?"}]})
+        sent.append(httpx.QueryParams(request.content.decode())["Body"])
+        return httpx.Response(outbound.twilio_status, json={})
+
+    outbound.twilio_status = 201
+    app_module.http = httpx.Client(transport=httpx.MockTransport(outbound))
+    from fastapi.testclient import TestClient
+    client = TestClient(app_module.app)
+
+    def post(kind, body="", client_id="acme-hvac"):
+        path = f"/t/{client_id}/{kind}"
+        params = {"From": "+15551234", "Body": body}
+        sig = _sign(SECRETS[client_id]["twilio"]["auth_token"], f"https://agent.example.com{path}", params)
+        assert client.post(path, data=params, headers={"X-Twilio-Signature": sig}).status_code == 200
+
+    post.outbound = outbound
+    return post, sent, llm_calls
+
+
+def test_no_texts_after_opt_out_until_start(texting):
+    post, sent, llm_calls = texting
+    post("missed-call")
+    assert "STOP to opt out" in sent.pop()
+    post("sms", "STOP")
+    post("sms", "how much for a new AC?")
+    post("missed-call")
+    assert sent == [] and llm_calls == []
+
+    post("sms", "need a quote", client_id="bright-floors")  # opt-outs are per client
+    assert len(sent) == 1
+    post("sms", "START")
+    post("sms", "need a quote")
+    assert len(sent) == 2
+
+
+def test_plain_opt_out_gets_one_confirmation(texting):
+    post, sent, llm_calls = texting
+    post("sms", "please stop texting me")
+    post("sms", "please stop texting me")
+    assert len(sent) == 1 and "won't get any more texts" in sent[0]
+    assert llm_calls == []
+
+
+def test_opt_out_survives_a_failed_confirmation(texting):
+    post, sent, _ = texting
+    post.outbound.twilio_status = 400
+    post("sms", "take me off your list")
+    post.outbound.twilio_status = 201
+    sent.clear()
+    post("missed-call")
+    assert sent == []
+
+
+def test_opt_outs_are_never_purged(tmp_path, monkeypatch):
+    import guards
+    g = SpendGuard(tmp_path / "s.db")
+    g.opt_out("acme-hvac", "+1555")
+    monkeypatch.setattr(guards.time, "time", lambda: 10**12)
+    g.reserve("acme-hvac", "+1666", daily_cap=5)
+    assert SpendGuard(tmp_path / "s.db").opted_out("acme-hvac", "+1555")
