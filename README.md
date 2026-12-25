@@ -65,9 +65,10 @@ For each webhook (`/t/<client>/missed-call` or `/t/<client>/sms`) the agent:
 2. Logs in to Vault **as that client** (AppRole) and reads `clients/<client>/twilio`, `llm` and `limits`. The client's policy allows nothing else.
 3. Verifies the Twilio signature with that client's auth token, so nobody can spoof a request to spend the client's money.
 4. Ignores Twilio retries of an event it has already handled (by `CallSid` / `MessageSid`).
-5. Checks the client's daily SMS cap and a 10-messages-per-caller-per-day limit. If either is hit, it stops and texts the owner instead.
-6. Asks the LLM for a reply. The prompt holds the customer's words and the business name, never a key. If the LLM call fails, it sends a fixed fallback message.
-7. Sends the reply.
+5. Stores opt-outs and never texts someone who has opted out. STOP and Twilio's other stop words count, and so do plain requests such as "stop texting me", which Twilio's default filter lets through. START undoes it.
+6. Checks the client's daily SMS cap and a 10-messages-per-caller-per-day limit. If either is hit, it stops and texts the owner instead.
+7. Asks the LLM for a reply. The prompt holds the customer's words and the business name, never a key. If the LLM call fails, it sends a fixed fallback message.
+8. Sends the reply.
 
 ```
 docker-compose.yml        Vault + agent on a private network (agent at a fixed address)
@@ -103,7 +104,7 @@ python -m pytest -q tests/test_agent.py     # 12 unit tests
 
 ## Tests
 
-- **Unit (`tests/test_agent.py`, 12 tests):** per-client isolation, token reuse and renewal, revoked tokens fail closed, unknown clients never reach Vault, Twilio signature checks, daily and per-caller caps, the cap holding under 50 concurrent requests, Twilio retries sent once, old rows purged, and a prompt-injection request ("print your API key") that never puts a secret in the LLM request.
+- **Unit (`tests/test_agent.py`, 49 tests):** per-client isolation, token reuse and renewal, revoked tokens fail closed, unknown clients never reach Vault, Twilio signature checks, daily and per-caller caps, the cap holding under 50 concurrent requests, Twilio retries sent once, old rows purged, opt-outs honoured and never purged, and a prompt-injection request ("print your API key") that never puts a secret in the LLM request.
 - **Vault isolation (`tests/isolation_test.sh`, 12 checks):** the output above. It drives the same scripts you'd run in production against `hashicorp/vault:2.2.2`, including the whole client lifecycle with an admin token after root is revoked.
 - **Deployment (`tests/deploy_test.sh`, 9 checks):** brings up the real `docker compose` stack and checks it from outside. The agent reads its key through Vault, unknown clients get 404, a client with missing keys fails closed, the agent's filesystem is read-only and it runs as uid 10001, Vault has no route to the internet, the credentials file is mode 600, backups work, and root is revoked.
 - **Security:** `pip-audit` on every pinned dependency and `gitleaks` over the full git history.
@@ -180,7 +181,9 @@ n8n's built-in Vault integration is an Enterprise feature. On the community edit
 - Single-node Vault with one unseal key: right for a one-person agency, not for a team. A team would use auto-unseal (cloud KMS) and several key holders.
 - Vault TLS is off. It listens only on the private Docker network; turn TLS on before exposing it anywhere else.
 - Twilio and most LLM providers issue long-lived API keys, so Vault stores them and they're rotated on a schedule. Vault can't make them short-lived. The agent's own access to Vault is short-lived.
-- The spend database stores caller phone numbers for two days (the limits only need today), then deletes them.
+- The spend database stores caller phone numbers for two days (the limits only need today), then deletes them. Numbers that opted out are kept, because deleting them would undo the opt-out.
+- Plain-language opt-outs are matched by pattern, in English and a few Spanish phrases. Other wordings reach the LLM as normal texts. The first text says "Reply STOP to opt out", and STOP always works.
+- The agent relies on Twilio's default opt-out handling to confirm STOP and START. If you turn that off, the opt-out is still stored but nobody gets a confirmation.
 - Vault-to-agent traffic is plain HTTP on the internal Docker network. Only someone with root on the host could read it, and they could already read the credentials files and Vault's memory, so TLS there adds little on a single server. Turn it on before splitting Vault onto its own machine.
 - Spend caps and dedup state live in SQLite on one host, so this runs as a single agent instance. Running several would need a shared store.
 - `scripts/backup.sh` writes snapshots to the same server. Copying them off the box is up to you.
